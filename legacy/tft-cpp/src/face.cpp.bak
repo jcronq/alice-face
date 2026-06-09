@@ -1,0 +1,205 @@
+// Face state machine — direct port of face_main.py
+#include "face.h"
+#include "ssd1289.h"
+
+namespace Face {
+
+static const uint16_t PALETTE[8] = {
+    0x0000, 0x3BCE, 0x10A3, 0xFFF9, 0xAD0E, 0x6AE8, 0x1245, 0xF7B0
+};
+static constexpr uint16_t BG_COLOR = 0x0000;
+
+static constexpr int SCREEN_W = 320;
+static constexpr int SCREEN_H = 240;
+static constexpr int X0_OFF = (SCREEN_W - SW * SCALE) / 2;
+static constexpr int Y0_OFF = (SCREEN_H - SH * SCALE) / 2;
+
+// Base sprite — 20 rows of 18 chars each, hex digit indexes the palette.
+static const char* BASE[SH] = {
+    "002222222222222220",
+    "024443333333333332",
+    "024443666666666632",
+    "024443111111111632",
+    "024443111111111632",
+    "255343111111111632",
+    "255343111111111632",
+    "255343111111111632",
+    "024443111111111632",
+    "024443111111111632",
+    "024443111111111632",
+    "024443333333333332",
+    "002225555555555220",
+    "000002545333342000",
+    "000002545333342000",
+    "000002545333342000",
+    "000002544444442000",
+    "000000242222420000",
+    "000000232002320000",
+    "000000020000200000",
+};
+
+struct StateRows { const char* r6; const char* r7; const char* r8; };
+
+static const char* const STATE_NAMES[] = {
+    "idle", "blink", "happy", "sleeping", "surprised", "speaking", "thinking"
+};
+static const StateRows STATE_ROWS[] = {
+    {"255343171111117632", "255343111711711632", "024443111777711632"}, // idle
+    {"255343111111111632", "255343111711711632", "024443111777711632"}, // blink
+    {"255343171111117632", "255343117777771632", "024443111777711632"}, // happy
+    {"255343133333333632", "255343111111111632", "024443111111111632"}, // sleeping
+    {"255343177777771632", "255343111711711632", "024443111711711632"}, // surprised
+    {"255343171111117632", "255343111777711632", "024443117777771632"}, // speaking
+    {"255343111711171632", "255343117111117632", "024443111111111632"}, // thinking
+};
+static constexpr int N_STATES = sizeof(STATE_NAMES) / sizeof(STATE_NAMES[0]);
+
+// Aliases: listening→thinking, sleep→sleeping
+static const char* const ALIAS_NAMES[] = {"listening", "sleep"};
+static const char* const ALIAS_TARGETS[] = {"thinking", "sleeping"};
+static constexpr int N_ALIASES = 2;
+
+// Public list includes both canonical + aliases.
+static const char* ALL_VALID[N_STATES + N_ALIASES];
+static bool g_valid_initted = false;
+static void ensure_valid_list() {
+    if (g_valid_initted) return;
+    for (int i = 0; i < N_STATES; i++) ALL_VALID[i] = STATE_NAMES[i];
+    for (int i = 0; i < N_ALIASES; i++) ALL_VALID[N_STATES + i] = ALIAS_NAMES[i];
+    g_valid_initted = true;
+}
+
+const char* const* valid_states(size_t& count) {
+    ensure_valid_list();
+    count = N_STATES + N_ALIASES;
+    return ALL_VALID;
+}
+
+static int find_state_index(const char* name) {
+    for (int i = 0; i < N_STATES; i++)
+        if (strcmp(name, STATE_NAMES[i]) == 0) return i;
+    return -1;
+}
+static const char* resolve_alias(const char* name) {
+    for (int i = 0; i < N_ALIASES; i++)
+        if (strcmp(name, ALIAS_NAMES[i]) == 0) return ALIAS_TARGETS[i];
+    return name;
+}
+
+static void make_sprite(int sidx, const char* out[SH]) {
+    for (int r = 0; r < SH; r++) out[r] = BASE[r];
+    out[6] = STATE_ROWS[sidx].r6;
+    out[7] = STATE_ROWS[sidx].r7;
+    out[8] = STATE_ROWS[sidx].r8;
+}
+
+// Logical→chip-native rectangle. Logical screen is 320W x 240H (landscape),
+// chip-native is x in 0..239, y in 0..319, with rotation applied.
+static void rfill(int x, int y, int w, int h, uint16_t color) {
+    int chip_x = (SCREEN_H - 1) - y - h + 1;
+    if (chip_x < 0) { h += chip_x; chip_x = 0; }
+    if (chip_x + h > SCREEN_H) h = SCREEN_H - chip_x;
+    if (h <= 0 || w <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (x + w > SCREEN_W) w = SCREEN_W - x;
+    if (w <= 0) return;
+    // Mirror the MicroPython chunking — keep partial writes short.
+    while (w > 96) {
+        SSD1289::fill_rect(chip_x, x, h, 96, color);
+        x += 96; w -= 96;
+    }
+    SSD1289::fill_rect(chip_x, x, h, w, color);
+}
+
+static void render_full(const char* sprite[SH]) {
+    SSD1289::fill_screen(BG_COLOR);
+    for (int row = 0; row < SH; row++) {
+        const char* line = sprite[row];
+        for (int col = 0; col < SW; col++) {
+            int idx = line[col] - '0';
+            if (idx == 0) continue;
+            rfill(X0_OFF + col * SCALE, Y0_OFF + row * SCALE, SCALE, SCALE, PALETTE[idx]);
+        }
+    }
+}
+
+static uint32_t g_last_diff_us = 0;
+static int g_last_diff_cells = 0;
+
+static void render_diff(const char* old_s[SH], const char* new_s[SH]) {
+    uint32_t t0 = micros();
+    int cells = 0;
+    for (int row = 0; row < SH; row++) {
+        const char* o = old_s[row];
+        const char* n = new_s[row];
+        if (strcmp(o, n) == 0) continue;
+        for (int col = 0; col < SW; col++) {
+            if (o[col] == n[col]) continue;
+            int idx = n[col] - '0';
+            uint16_t color = (idx == 0) ? BG_COLOR : PALETTE[idx];
+            rfill(X0_OFF + col * SCALE, Y0_OFF + row * SCALE, SCALE, SCALE, color);
+            cells++;
+        }
+    }
+    g_last_diff_us = micros() - t0;
+    g_last_diff_cells = cells;
+}
+
+// ---- state machine ----
+static String g_state = "idle";
+static const char* g_sprite[SH];
+static uint32_t g_next_blink = 0;
+static uint32_t g_next_speak = 0;
+static bool g_speak_open = false;
+
+bool init() {
+    int sidx = find_state_index("idle");
+    make_sprite(sidx, g_sprite);
+    render_full(g_sprite);
+    g_next_blink = millis() + 2500;
+    return true;
+}
+
+bool set_state(const String& raw) {
+    String name = raw;
+    name.trim();
+    const char* resolved = resolve_alias(name.c_str());
+    int sidx = find_state_index(resolved);
+    if (sidx < 0) return false;
+    if (g_state == resolved) return true;
+    g_state = resolved;
+    const char* new_sprite[SH];
+    make_sprite(sidx, new_sprite);
+    render_diff(g_sprite, new_sprite);
+    for (int r = 0; r < SH; r++) g_sprite[r] = new_sprite[r];
+    g_next_blink = millis() + 2500;
+    return true;
+}
+
+const String& state() { return g_state; }
+
+static void swap_to(int sidx) {
+    const char* new_sprite[SH];
+    make_sprite(sidx, new_sprite);
+    render_diff(g_sprite, new_sprite);
+    for (int r = 0; r < SH; r++) g_sprite[r] = new_sprite[r];
+}
+
+void tick(uint32_t now) {
+    if (g_state == "idle" && (int32_t)(now - g_next_blink) >= 0) {
+        swap_to(find_state_index("blink"));
+        delay(130);
+        swap_to(find_state_index("idle"));
+        g_next_blink = now + 2500 + (esp_random() & 0x7FF) * 2;
+    } else if (g_state == "speaking" && (int32_t)(now - g_next_speak) >= 0) {
+        // Alternate mouth open / closed by swapping between speaking and happy mouth shape.
+        int target = g_speak_open ? find_state_index("happy") : find_state_index("speaking");
+        swap_to(target);
+        g_speak_open = !g_speak_open;
+        g_next_speak = now + 160;
+    }
+}
+
+uint32_t last_diff_us() { return g_last_diff_us; }
+
+} // namespace Face

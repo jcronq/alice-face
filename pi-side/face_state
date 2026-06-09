@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""face_state — set alice's face expression by POSTing to the ESP32.
+
+Usage:
+  face_state idle | listening | thinking | speaking | happy | surprised | sleep
+
+URL: $ALICE_FACE_URL (default http://alice-face.local:8080),
+falls back to http://10.20.30.171:8080 if mDNS resolution fails.
+Argv interface is identical to the legacy /tmp-file version.
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+VALID = {"idle", "listening", "thinking", "speaking", "happy", "surprised", "sleep"}
+DEFAULT_URL = "http://alice-face.local:8080"
+FALLBACK_URL = "http://10.20.30.171:8080"
+
+
+def post_state(base, state, timeout=3.0):
+    req = urllib.request.Request(
+        base.rstrip("/") + "/state",
+        data=json.dumps({"state": state}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read()
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in VALID:
+        print(f"usage: face_state {{{' | '.join(sorted(VALID))}}}", file=sys.stderr)
+        return 2
+    state = sys.argv[1]
+    base = os.environ.get("ALICE_FACE_URL", DEFAULT_URL)
+    try:
+        status, _ = post_state(base, state)
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        if base == DEFAULT_URL:
+            try:
+                status, _ = post_state(FALLBACK_URL, state)
+                base = FALLBACK_URL
+            except (urllib.error.URLError, OSError, TimeoutError) as e2:
+                print(f"face_state: both {DEFAULT_URL} and {FALLBACK_URL} unreachable: {e2}", file=sys.stderr)
+                return 1
+        else:
+            print(f"face_state: {base} unreachable: {e}", file=sys.stderr)
+            return 1
+    if 200 <= status < 300:
+        print(state)
+        return 0
+    print(f"face_state: HTTP {status} from {base}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
